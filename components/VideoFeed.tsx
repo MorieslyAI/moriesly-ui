@@ -15,6 +15,8 @@ interface VideoFeedProps {
   radiationLevel?: number; // New: 0 to 100 (Sugar Grams)
   hideScanModes?: boolean; // New prop to hide toggles in consultation mode
   uploadedImage?: string | null; // Base64 of manually uploaded image
+  uploadedImagePreview?: string | null; // Original Data URL, including its MIME type
+  isPreparingUpload?: boolean;
 }
 
 export interface VideoFeedHandle {
@@ -34,7 +36,9 @@ const VideoFeed = forwardRef<VideoFeedHandle, VideoFeedProps>(({
     onScanTrigger, 
     radiationLevel = 0, 
     hideScanModes = false,
-    uploadedImage
+    uploadedImage,
+    uploadedImagePreview,
+    isPreparingUpload = false
 }, ref) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -246,14 +250,14 @@ const VideoFeed = forwardRef<VideoFeedHandle, VideoFeedProps>(({
       {uploadedImage ? (
           <div className="relative w-full h-full bg-black">
              <img 
-               src={`data:image/jpeg;base64,${uploadedImage}`} 
+               src={uploadedImagePreview || `data:image/jpeg;base64,${uploadedImage}`}
                className={`w-full h-full object-cover transition-all duration-300 ${isScanning || isProcessing ? 'scale-105' : 'scale-100'} opacity-90`}
-               alt="Analysis Target"
+               alt="Preview foto makanan yang diunggah"
              />
              <div className="absolute top-4 left-1/2 -translate-x-1/2 bg-zinc-800/80 backdrop-blur-md px-3 py-1 rounded-full border border-white/10 z-10 shadow-lg">
                 <span className="text-[10px] font-bold text-white uppercase tracking-wider flex items-center gap-1">
                     <span className="w-1.5 h-1.5 bg-teal-500 rounded-full animate-pulse"></span>
-                    Upload Mode
+                    Foto siap dianalisis
                 </span>
              </div>
           </div>
@@ -308,6 +312,20 @@ const VideoFeed = forwardRef<VideoFeedHandle, VideoFeedProps>(({
       )}
 
       <canvas ref={canvasRef} className="hidden" />
+
+      {isPreparingUpload && (
+        <div className="absolute inset-0 z-60 flex flex-col items-center justify-center gap-3 bg-black/70 backdrop-blur-sm text-white">
+          <div className="w-10 h-10 rounded-full border-4 border-teal-400/30 border-t-teal-400 animate-spin" />
+          <div className="text-center">
+            <p className="text-sm font-black uppercase tracking-wider">
+              Menyiapkan foto
+            </p>
+            <p className="mt-1 text-xs text-zinc-300">
+              Mengonversi format gambar bila diperlukan…
+            </p>
+          </div>
+        </div>
+      )}
       
 
 

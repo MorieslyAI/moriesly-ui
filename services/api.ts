@@ -3,6 +3,11 @@
 // Access token disimpan di memory (tidak di localStorage) agar aman dari XSS.
 
 import { auth } from "./firebase";
+import {
+  AppVersionPolicy,
+  getAppRequestHeaders,
+  notifyAppUpdateRequired,
+} from "./appVersion";
 
 const BASE_URL = import.meta.env.VITE_API_URL ?? "http://localhost:4000";
 
@@ -21,6 +26,7 @@ export function getAccessToken(): string | null {
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
+    ...getAppRequestHeaders(),
     ...(options.headers as Record<string, string>),
   };
 
@@ -49,6 +55,21 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const data = await res.json().catch(() => ({}));
 
   if (!res.ok) {
+    if (res.status === 426 && (data as any)?.code === "APP_UPDATE_REQUIRED") {
+      notifyAppUpdateRequired({
+        status: "required",
+        updateRequired: true,
+        updateAvailable: true,
+        currentVersionCode: Number(
+          getAppRequestHeaders()["X-App-Version-Code"] ?? 0,
+        ),
+        minimumVersionCode: (data as any).minimumVersionCode,
+        latestVersionCode: (data as any).latestVersionCode,
+        latestVersionName: (data as any).latestVersionName,
+        message: (data as any).error,
+        storeUrl: (data as any).storeUrl,
+      });
+    }
     const message = (data as any)?.error ?? `Request failed: ${res.status}`;
     const err = new Error(message) as Error & {
       status: number;
@@ -76,6 +97,19 @@ export interface AuthResponse {
   accessToken: string;
   expiresIn: number;
   isNewUser?: boolean;
+}
+
+export async function getAppVersionStatus(
+  platform: "android",
+  versionCode: number,
+): Promise<AppVersionPolicy> {
+  const query = new URLSearchParams({
+    platform,
+    versionCode: String(versionCode),
+  });
+  return request<AppVersionPolicy>(`/app/version?${query.toString()}`, {
+    method: "GET",
+  });
 }
 
 export interface MeResponse {
@@ -248,6 +282,15 @@ export interface FullUserProfileResponse {
   isWearableConnected?: boolean;
   subscriptionPlan?: string;
   subscriptionExpiresAt?: string | null;
+  subscriptionStatus?: string;
+  subscriptionExpiry?: string | null;
+  subscription?: {
+    plan?: string;
+    status?: string;
+    currentPeriodStart?: string | null;
+    currentPeriodEnd?: string | null;
+    source?: string | null;
+  };
   profile?: {
     name: string;
     gender: "male" | "female";
@@ -1115,6 +1158,7 @@ export async function streamChatMessage(
 ): Promise<void> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
+    ...getAppRequestHeaders(),
   };
 
   if (_accessToken) {
@@ -1130,6 +1174,21 @@ export async function streamChatMessage(
 
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
+    if (res.status === 426 && (data as any)?.code === "APP_UPDATE_REQUIRED") {
+      notifyAppUpdateRequired({
+        status: "required",
+        updateRequired: true,
+        updateAvailable: true,
+        currentVersionCode: Number(
+          getAppRequestHeaders()["X-App-Version-Code"] ?? 0,
+        ),
+        minimumVersionCode: (data as any).minimumVersionCode,
+        latestVersionCode: (data as any).latestVersionCode,
+        latestVersionName: (data as any).latestVersionName,
+        message: (data as any).error,
+        storeUrl: (data as any).storeUrl,
+      });
+    }
     throw new Error((data as any)?.error ?? `Stream failed: ${res.status}`);
   }
 

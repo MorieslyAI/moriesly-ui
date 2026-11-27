@@ -110,6 +110,72 @@ import {
   getSocketToken,
 } from "./services/api";
 
+const PENDING_SCAN_STORAGE_KEY = "moriesly.pendingScan.v1";
+const PENDING_SCAN_MAX_AGE_MS = 15 * 60 * 1000;
+
+type PendingBackgroundScan = {
+  base64Image: string;
+  scanMode: "food" | "label" | "qr" | "receipt";
+  createdAt: number;
+};
+
+const readPendingBackgroundScan = (): PendingBackgroundScan | null => {
+  try {
+    const raw = localStorage.getItem(PENDING_SCAN_STORAGE_KEY);
+    if (!raw) return null;
+    const job = JSON.parse(raw) as PendingBackgroundScan;
+    if (
+      !job.base64Image ||
+      !["food", "label", "qr", "receipt"].includes(job.scanMode) ||
+      Date.now() - job.createdAt > PENDING_SCAN_MAX_AGE_MS
+    ) {
+      localStorage.removeItem(PENDING_SCAN_STORAGE_KEY);
+      return null;
+    }
+    return job;
+  } catch {
+    localStorage.removeItem(PENDING_SCAN_STORAGE_KEY);
+    return null;
+  }
+};
+
+const fileToDataUrl = (file: Blob): Promise<string> =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () =>
+      typeof reader.result === "string"
+        ? resolve(reader.result)
+        : reject(new Error("Invalid image data"));
+    reader.onerror = () => reject(reader.error || new Error("File read failed"));
+    reader.readAsDataURL(file);
+  });
+
+const isHeicOrHeifFile = async (file: File): Promise<boolean> => {
+  const normalizedType = file.type.toLowerCase();
+  const normalizedName = file.name.toLowerCase();
+  if (
+    normalizedType === "image/heic" ||
+    normalizedType === "image/heif" ||
+    normalizedName.endsWith(".heic") ||
+    normalizedName.endsWith(".heif")
+  ) {
+    return true;
+  }
+
+  // Some iOS/Android pickers return an empty or generic MIME type. HEIF
+  // files expose their container brand after the initial `ftyp` marker.
+  const header = new Uint8Array(await file.slice(0, 32).arrayBuffer());
+  const signature = String.fromCharCode(...header).toLowerCase();
+  return (
+    signature.includes("ftypheic") ||
+    signature.includes("ftypheix") ||
+    signature.includes("ftyphevc") ||
+    signature.includes("ftyphevx") ||
+    signature.includes("ftypmif1") ||
+    signature.includes("ftypmsf1")
+  );
+};
+
 const getDocumentScrollY = () =>
   window.scrollY ||
   document.scrollingElement?.scrollTop ||
@@ -492,7 +558,7 @@ function App() {
   const [isScanning, setIsScanning] = useState(false);
   const [scanMode, setScanMode] = useState<
     "food" | "label" | "qr" | "receipt" | "versus"
-  >("food");
+  >(() => readPendingBackgroundScan()?.scanMode || "food");
   const [isConfirmingScan, setIsConfirmingScan] = useState(false);
   const [showLogsModal, setShowLogsModal] = useState(false);
 
@@ -512,7 +578,13 @@ function App() {
   const [consultationHistory, setConsultationHistory] = useState<
     ConsultationSession[]
   >([]);
-  const [uploadedImage, setUploadedImage] = useState<string | null>(null);
+  const [uploadedImage, setUploadedImage] = useState<string | null>(
+    () => readPendingBackgroundScan()?.base64Image || null,
+  );
+  const [uploadedImagePreview, setUploadedImagePreview] = useState<
+    string | null
+  >(null);
+  const [isPreparingUpload, setIsPreparingUpload] = useState(false);
 
   const aiResponseBuffer = useRef<string>("");
   const activeLogId = useRef<string | null>(null);
@@ -648,6 +720,9 @@ function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const activeVideoSessionIdRef = useRef<string | null>(null);
   const isFinalizingVideoRef = useRef(false);
+  const isScanningRef = useRef(false);
+  const resumePendingScanRef = useRef<() => void>(() => {});
+  isScanningRef.current = isScanning;
   const [videoRemainingSeconds, setVideoRemainingSeconds] = useState<
     number | null
   >(null);
@@ -688,6 +763,15 @@ function App() {
   const applyServerProfile = useCallback(
     (server: api.FullUserProfileResponse) => {
       const p = server.profile;
+      const rawSubscriptionPlan =
+        server.subscription?.plan ?? server.subscriptionPlan;
+      const normalizedSubscriptionPlan = rawSubscriptionPlan
+        ? rawSubscriptionPlan.toLowerCase().trim().replace(/[\s-]+/g, "_")
+        : undefined;
+      const subscriptionExpiresAt =
+        server.subscription?.currentPeriodEnd ??
+        server.subscriptionExpiry ??
+        server.subscriptionExpiresAt;
 
       setUserStats((prev) => ({
         ...prev,
@@ -705,9 +789,10 @@ function App() {
           p?.isManualSugarOverride ?? prev.isManualSugarOverride,
         isWearableConnected:
           server.isWearableConnected ?? prev.isWearableConnected,
-        subscriptionPlan: server.subscriptionPlan ?? prev.subscriptionPlan ?? "free",
+        subscriptionPlan:
+          normalizedSubscriptionPlan ?? prev.subscriptionPlan ?? "free",
         subscriptionExpiresAt:
-          server.subscriptionExpiresAt ?? prev.subscriptionExpiresAt ?? null,
+          subscriptionExpiresAt ?? prev.subscriptionExpiresAt ?? null,
         streak: server.streak ?? prev.streak,
         lastCheckInDate: server.lastCheckInDate ?? prev.lastCheckInDate,
         checkInDates: server.checkInDates ?? prev.checkInDates,
@@ -1338,18 +1423,46 @@ function App() {
     return null;
   };
 
-  const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (file) {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        const base64 = (reader.result as string).split(",")[1];
-        setUploadedImage(base64);
-      };
-      reader.readAsDataURL(file);
-    }
     // CRITICAL: Reset input value so onChange fires even if the same file is selected again
     e.target.value = "";
+    if (!file) return;
+
+    setIsPreparingUpload(true);
+    setUploadedImagePreview(null);
+    setUploadedImage(null);
+
+    try {
+      let previewBlob: Blob = file;
+      if (await isHeicOrHeifFile(file)) {
+        const { heicTo, isHeic } = await import("heic-to/csp");
+        if (!(await isHeic(file))) {
+          throw new Error("Invalid HEIC/HEIF image");
+        }
+        previewBlob = await heicTo({
+          blob: file,
+          type: "image/jpeg",
+          quality: 0.88,
+        });
+      }
+
+      const previewUrl = await fileToDataUrl(previewBlob);
+      const base64 = previewUrl.split(",")[1];
+      if (!base64) throw new Error("Image conversion returned no data");
+
+      setUploadedImagePreview(previewUrl);
+      setUploadedImage(base64);
+    } catch (error) {
+      console.error("Failed to prepare uploaded image", error);
+      setUploadedImagePreview(null);
+      setUploadedImage(null);
+      alert(
+        "Foto tidak dapat dibaca. Gunakan HEIC, HEIF, JPEG, PNG, atau WebP yang valid.",
+      );
+    } finally {
+      setIsPreparingUpload(false);
+    }
   };
 
   // --- FACE SCAN HANDLER (fully delegated to BE) ---
@@ -1410,16 +1523,20 @@ function App() {
     }
   };
 
-  const handleManualScan = async () => {
+  const handleManualScan = async (resumeJob?: PendingBackgroundScan) => {
     if (hasActiveScanJob) return;
-    const base64Image = uploadedImage || videoFeedRef.current?.getSnapshot();
+    const activeScanMode = resumeJob?.scanMode || scanMode;
+    const base64Image =
+      resumeJob?.base64Image ||
+      uploadedImage ||
+      videoFeedRef.current?.getSnapshot();
     if (!base64Image) {
       updateStreamingLog("spy", "Error: No image.");
       return;
     }
 
     // --- VERSUS MODE LOGIC ---
-    if (scanMode === "versus") {
+    if (activeScanMode === "versus") {
       if (versusStage === "idle" || versusStage === "captureA") {
         setVersusImgA(base64Image);
         setVersusStage("captureB");
@@ -1438,6 +1555,21 @@ function App() {
       }
     }
 
+    if (activeScanMode !== "versus") {
+      try {
+        localStorage.setItem(
+          PENDING_SCAN_STORAGE_KEY,
+          JSON.stringify({
+            base64Image,
+            scanMode: activeScanMode,
+            createdAt: resumeJob?.createdAt || Date.now(),
+          } satisfies PendingBackgroundScan),
+        );
+      } catch (error) {
+        console.warn("Unable to persist pending scan for app resume", error);
+      }
+    }
+
     setIsScanning(true);
     setPendingItem(null);
     setIdentifiedItem(null);
@@ -1445,7 +1577,7 @@ function App() {
     setLabelResult(null);
     setReceiptResult(null);
     setBarcodeResult(null);
-    if (scanMode !== "versus") {
+    if (activeScanMode !== "versus") {
       setVersusResult(null);
     } // Only clear versus if not in versus mode
     setIsCorrecting(false);
@@ -1460,7 +1592,7 @@ function App() {
 
     try {
       // --- VERSUS MODE LOGIC ---
-      if (scanMode === "versus") {
+      if (activeScanMode === "versus") {
         const apiRes = await postVersusScan(
           versusImgA || base64Image,
           base64Image,
@@ -1479,9 +1611,10 @@ function App() {
       }
       // --- STANDARD PROMPT CONSTRUCTION ---
       else {
-        const apiRes = await postScanImage(base64Image, scanMode); // Use API
+        const apiRes = await postScanImage(base64Image, activeScanMode); // Use API
 
         if (apiRes.success && apiRes.data) {
+          localStorage.removeItem(PENDING_SCAN_STORAGE_KEY);
           try {
             const data = apiRes.data;
 
@@ -1535,7 +1668,7 @@ function App() {
               return;
             }
 
-            if (scanMode === "receipt") {
+            if (activeScanMode === "receipt") {
               setReceiptResult(data);
               // CRITICAL FIX: Calculate total sugar from individual items
               // 'wastedOnSugar' is a monetary value, not grams.
@@ -1557,8 +1690,9 @@ function App() {
                 imageBase64: base64Image,
                 metadata: data,
               });
-            } else if (scanMode === "label") {
+            } else if (activeScanMode === "label") {
               setLabelResult(data);
+              setIsScanPanelExpanded(true);
               addHistoryItem({
                 id: uuidv4(),
                 name: "Label Scan",
@@ -1570,8 +1704,9 @@ function App() {
                 imageBase64: base64Image,
                 metadata: data,
               });
-            } else if (scanMode === "qr") {
+            } else if (activeScanMode === "qr") {
               setBarcodeResult(data);
+              setIsScanPanelExpanded(true);
               addHistoryItem({
                 id: uuidv4(),
                 name: data.product_name || "Barcode Scan",
@@ -1584,18 +1719,21 @@ function App() {
                 metadata: data,
               });
             } else {
+              const identifiedType =
+                data.type === "drink" ? "drink" : "food";
               setIdentifiedItem({
                 name: data.name || "Unknown Item",
-                type: data.type === "drink" ? "drink" : "food",
+                type: identifiedType,
                 imageBase64: base64Image,
               });
-              // The identify scan already returns the full analysis payload
-              // (macros, vitamins, verdict, etc.) — cache it so confirming
-              // the identified item doesn't re-request the same analysis.
+              // Keep the complete response ready for "View Result" so the
+              // confirmation screen does not trigger another API request.
               setCachedScanData(
-                data && data.macros ? sanitizeNutritionalData(data) : null,
+                data.macros ? sanitizeNutritionalData(data) : null,
               );
               setIsConfirmingScan(true);
+              // Open the preview automatically when analysis completes.
+              setIsScanPanelExpanded(true);
             }
           } catch (err) {
             console.error("Failed to parse scan result:", err);
@@ -1605,6 +1743,9 @@ function App() {
       }
     } catch (e: any) {
       console.error(e);
+      if (e?.status >= 400 && e?.status < 500 && e?.status !== 408 && e?.status !== 429) {
+        localStorage.removeItem(PENDING_SCAN_STORAGE_KEY);
+      }
       updateStreamingLog("spy", "Scan Failed");
       if (!showLimitOrPlanAlert(e)) {
         alert("Scan failed. Please check your connection or try again.");
@@ -1613,6 +1754,39 @@ function App() {
       setIsScanning(false);
     }
   };
+
+  resumePendingScanRef.current = () => {
+    if (isScanningRef.current) return;
+    const pendingScan = readPendingBackgroundScan();
+    if (!pendingScan) return;
+
+    setScanMode(pendingScan.scanMode);
+    setUploadedImage(pendingScan.base64Image);
+    void handleManualScan(pendingScan);
+  };
+
+  useEffect(() => {
+    if (!isLoggedIn || !isSetupComplete || !isNativePlatform()) return;
+
+    const resumeTimer = window.setTimeout(
+      () => resumePendingScanRef.current(),
+      300,
+    );
+    let removeStateListener: (() => void) | undefined;
+
+    CapacitorApp.addListener("appStateChange", ({ isActive }) => {
+      if (isActive) {
+        window.setTimeout(() => resumePendingScanRef.current(), 500);
+      }
+    }).then((listener) => {
+      removeStateListener = () => listener.remove();
+    });
+
+    return () => {
+      window.clearTimeout(resumeTimer);
+      removeStateListener?.();
+    };
+  }, [isLoggedIn, isSetupComplete]);
 
   const handleReanalyze = async (
     overrideName?: string,
@@ -2207,14 +2381,17 @@ function App() {
       radiationLevel={pendingItem?.sugar || 0}
       hideScanModes={currentView === "consultant"}
       uploadedImage={uploadedImage}
+      uploadedImagePreview={uploadedImagePreview}
+      isPreparingUpload={isPreparingUpload}
       headerAction={
         <div className="flex gap-2">
           <button
             onClick={() => fileInputRef.current?.click()}
+            disabled={isPreparingUpload}
             className="bg-zinc-800/80 backdrop-blur-md text-white p-2.5 rounded-full border border-zinc-700 shadow-lg active:scale-95 transition-all hover:bg-zinc-700"
             title="Upload Image"
           >
-            <svg
+            {isPreparingUpload ? <Loader2 className="w-5 h-5 animate-spin" /> : <svg
               className="w-5 h-5"
               fill="none"
               viewBox="0 0 24 24"
@@ -2226,12 +2403,15 @@ function App() {
                 strokeWidth={2}
                 d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"
               />
-            </svg>
+            </svg>}
           </button>
           {/* Clear Image Button */}
           {uploadedImage && (
             <button
-              onClick={() => setUploadedImage(null)}
+              onClick={() => {
+                setUploadedImage(null);
+                setUploadedImagePreview(null);
+              }}
               className="bg-rose-600/80 backdrop-blur-md text-white p-2.5 rounded-full border border-rose-500 shadow-lg active:scale-95 transition-all hover:bg-rose-500"
               title="Clear Image"
             >
@@ -2376,7 +2556,7 @@ function App() {
         type="file"
         ref={fileInputRef}
         className="hidden"
-        accept="image/*"
+        accept="image/*,.heic,.heif"
         onChange={handleImageUpload}
       />
 
@@ -2755,6 +2935,18 @@ function App() {
                   ) : identifiedItem ? (
                     isConfirmingScan ? (
                       <div className="animate-in fade-in slide-in-from-bottom-4 duration-500 flex flex-col gap-4 items-center text-center py-4 md:py-8">
+                        {identifiedItem.imageBase64 && (
+                          <div className="w-full h-44 md:h-56 rounded-2xl overflow-hidden border border-zinc-200 dark:border-zinc-800 shadow-sm">
+                            <img
+                              src={
+                                uploadedImagePreview ||
+                                `data:image/jpeg;base64,${identifiedItem.imageBase64}`
+                              }
+                              alt="Preview hasil scan"
+                              className="w-full h-full object-cover"
+                            />
+                          </div>
+                        )}
                         <div className="w-16 h-16 md:w-24 md:h-24 bg-teal-100 dark:bg-teal-900/30 rounded-full flex items-center justify-center mb-1">
                           <Check className="w-8 h-8 md:w-12 md:h-12 text-teal-500" />
                         </div>
@@ -2781,7 +2973,7 @@ function App() {
                             disabled={isScanning}
                             className="w-full py-3 md:py-4 bg-teal-500 hover:bg-teal-400 text-white rounded-2xl font-black uppercase tracking-wider shadow-lg shadow-teal-500/30 transition-all active:scale-95 disabled:opacity-50 text-sm md:text-base"
                           >
-                            {isScanning ? "Analyzing..." : "View AI Analysis"}
+                            {isScanning ? "Analyzing..." : "View Result"}
                           </button>
 
                           <div className="relative flex items-center justify-center py-1 md:py-2">
